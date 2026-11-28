@@ -1,0 +1,113 @@
+Bước 1: Cài đặt Unsloth và các gói phụ thuộc cần thiết
+!pip install unsloth
+!pip install --no-deps trl peft accelerate bitsandbytes
+
+Bước 2: Nạp mô hình Qwen2.5-3B-Instruct-bnb-4bit
+import torch
+from unsloth import FastLanguageModel
+
+max_seq_length = 1024
+dtype = None
+load_in_4bit = True
+
+model, tokenizer = FastLanguageModel.from_pretrained(
+    model_name="unsloth/Qwen2.5-3B-Instruct-bnb-4bit",
+    max_seq_length=max_seq_length,
+    dtype=dtype,
+    load_in_4bit=load_in_4bit,
+)
+
+model = FastLanguageModel.get_peft_model(
+    model,
+    r=16,
+    target_modules=[
+        "q_proj", "k_proj", "v_proj", "o_proj",
+        "gate_proj", "up_proj", "down_proj",
+    ],
+    lora_alpha=16,
+    lora_dropout=0,
+    bias="none",
+    use_gradient_checkpointing="unsloth",
+    random_state=3407,
+)
+
+print("[*] Sẵn sàng mô hình và LoRA Adapter.")
+
+Bước 3: Nạp dữ liệu đã được clean và tạo đáp án bởi Qwen70B:
+import json
+from datasets import Dataset
+from unsloth.chat_templates import get_chat_template
+
+tokenizer = get_chat_template(
+    tokenizer,
+    chat_template="qwen-2.5",
+    mapping={"role": "role", "content": "content", "user": "user", "assistant": "assistant"},
+)
+
+def formatting_prompts_func(examples):
+    convos = examples["messages"]
+    texts = [
+        tokenizer.apply_chat_template(
+            convo,
+            tokenize=False,
+            add_generation_prompt=False
+        )
+        for convo in convos
+    ]
+    return {"text": texts}
+
+raw_data = []
+with open("/content/dataset_qwen.jsonl", "r", encoding="utf-8") as f:
+    for line in f:
+        if line.strip():
+            raw_data.append(json.loads(line))
+
+dataset = Dataset.from_list(raw_data)
+dataset = dataset.map(formatting_prompts_func, batched=True)
+
+print(f"[*] Đã nạp thành công {len(dataset)} mẫu vào bộ nhớ huấn luyện.")
+
+Bước 4: Bắt đầu huấn luyện
+import torch
+from trl import SFTTrainer
+from transformers import TrainingArguments
+
+trainer = SFTTrainer(
+    model=model,
+    tokenizer=tokenizer,
+    train_dataset=dataset,
+    dataset_text_field="text",
+    max_seq_length=max_seq_length,
+    dataset_num_proc=2,
+    packing=False,
+    args=TrainingArguments(
+        num_train_epochs=3,                  # Chạy trọn vẹn 3 epochs (~188 steps)
+        per_device_train_batch_size=2,
+        gradient_accumulation_steps=8,       # Batch size hiệu dụng = 16
+        warmup_steps=10,                     # Thay thế warmup_ratio bằng 10 steps (tương đương 5%)
+        learning_rate=1.5e-4,
+        fp16=not torch.cuda.is_bf16_supported(),
+        bf16=torch.cuda.is_bf16_supported(),
+        logging_steps=20,
+        optim="adamw_8bit",
+        weight_decay=0.01,
+        lr_scheduler_type="cosine",
+        seed=3407,
+        output_dir="outputs",
+    ),
+)
+
+print("[*] Bắt đầu quá trình Fine-tuning 1.000 bài...")
+trainer_stats = trainer.train()
+print(f"[*] Huấn luyện hoàn tất sau {round(trainer_stats.metrics['train_runtime'] / 60, 2)} phút!")
+
+Bước 5: Lưu và lượng tử hóa sang GGUF chuẩn Q4_K_M
+model.save_pretrained_gguf(
+    "qwen2.5_vn30_sentiment",
+    tokenizer,
+    quantization_method="q4_k_m"
+)
+
+print("[*] Đã xuất xong file GGUF!")
+
+Bước 6: Đưa qwen vào chương trình và sử dụng
