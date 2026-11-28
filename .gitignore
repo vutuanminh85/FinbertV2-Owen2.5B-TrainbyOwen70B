@@ -1,0 +1,16 @@
+# Python virtual environments
+venv/
+.venv/
+
+# Python bytecode & cache
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Local AI agent skill symlinks (pointing inside venv)
+.agents/
+.claude/
+
+# Local secrets / environment variables
+.env
+.streamlit/secrets.toml
